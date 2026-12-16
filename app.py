@@ -1389,17 +1389,22 @@ def _read_sidecar(path):
 
 
 def scan_programs(file_list):
-    """После загрузки записей: ищем <имя записи>.txt рядом с каждой, готовим список выбора."""
-    PROGRAM_TEXTS.clear()
+    """После выбора записей: ищем <имя записи>.txt рядом с каждой, готовим список выбора.
+    Уже прочитанные тексты (в т.ч. отредактированные) сохраняются; устаревшие записи убираются."""
+    keep = [getattr(f, "name", f) for f in (file_list or [])]
+    for src in list(PROGRAM_TEXTS):
+        if src not in keep:
+            del PROGRAM_TEXTS[src]
     _SELECTED_PROGRAM[0] = None
     choices = []
-    for f in file_list or []:
-        src = getattr(f, "name", f)
-        cand = Path(src).with_name(Path(src).stem + ".txt")
-        text = _read_sidecar(cand) if cand.exists() else None
-        if text is not None:
-            PROGRAM_TEXTS[src] = {"txt": str(cand), "text": text}
-            choices.append((f"{Path(src).name} — {cand.name}", src))
+    for src in keep:
+        if src not in PROGRAM_TEXTS:
+            cand = Path(src).with_name(Path(src).stem + ".txt")
+            text = _read_sidecar(cand) if cand.exists() else None
+            if text is not None:
+                PROGRAM_TEXTS[src] = {"txt": str(cand), "text": text}
+        if src in PROGRAM_TEXTS:
+            choices.append((f"{Path(src).name} — {Path(PROGRAM_TEXTS[src]['txt']).name}", src))
         else:
             choices.append((f"{Path(src).name} — анонса нет", src))
     return gr.update(choices=choices, value=None)
@@ -1487,14 +1492,21 @@ def run_batch(files, mode, scenario, meet_date, multi, nspk, names, own_side, co
 def build_ui():
     scen = scenario_names()
     models = ollama_models()
-    # копии загруженных записей в Temp\gradio: раз в час удаляются старше суток (прогон идёт минуты-часы, суток хватает)
+    # записи выбираются системным диалогом и обрабатываются с места (в Temp\gradio копий нет);
+    # delete_cache оставлен на случай будущих загрузок через gr.File (результаты, outs)
     with gr.Blocks(title="Конспектор", delete_cache=(3600, 86400)) as demo:
         gr.Markdown("# Конспектор\nЗапись → транскрипт с метками времени → смыслы. Всё локально, "
                     "файлы никуда не отправляются.")
         with gr.Row():
             with gr.Column(scale=2):
-                files = gr.File(label="Записи (можно несколько — обработаются по очереди)",
-                                file_count="multiple", file_types=["audio", "video"])
+                # путь к оригиналу нужен для автопоиска <имя>.txt: браузер его не передаёт,
+                # поэтому выбор записей — системный диалог Windows (и записи не копируются в Temp\gradio)
+                files_state = gr.State([])
+                with gr.Row():
+                    add_files = gr.Button("Добавить записи…")
+                    clear_files = gr.Button("Очистить список")
+                files_box = gr.Textbox(label="Записи в очереди (обрабатываются по порядку)", lines=3,
+                                       interactive=False, placeholder="Нажмите «Добавить записи…»")
                 with gr.Row():
                     mode = gr.Radio(list(MODES), value="Обычный", label="Режим",
                                     info="Экспресс: быстро, без выравнивания и спикеров, один проход LLM. "
@@ -1548,11 +1560,35 @@ def build_ui():
                 outs = gr.File(label="Результаты (итог.md, итог_кратко.md и транскрипт.md)", file_count="multiple",
                                interactive=False)
                 preview = gr.Markdown(label="Последний итог")
-        ev = go.click(run_batch, [files, mode, scenario, meet_date, multi, nspk, names, own_side, context,
+        ev = go.click(run_batch, [files_state, mode, scenario, meet_date, multi, nspk, names, own_side, context,
                                   program, model, max_min, pause_s, pause_mode, pause_input], [logbox, table, outs, preview])
 
-        files.upload(scan_programs, inputs=files, outputs=[program_list])
-        files.change(scan_programs, inputs=files, outputs=[program_list])
+        def pick_files(current):
+            """Системный диалог Windows: полные пути к оригиналам (для автопоиска <имя>.txt рядом)."""
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            try:
+                picked = filedialog.askopenfilenames(
+                    parent=root, title="Выберите записи",
+                    filetypes=[("Аудио и видео", "*.mp4 *.wmv *.mkv *.webm *.mov *.avi *.flv "
+                                               "*.m4a *.mp3 *.wav *.aac *.flac *.opus *.ogg"),
+                               ("Все файлы", "*.*")])
+            finally:
+                root.destroy()
+            if not picked:
+                return current, gr.update(), gr.update()
+            merged = list(dict.fromkeys(list(current) + list(picked)))  # без дублей, порядок сохранён
+            return merged, "\n".join(merged), scan_programs(merged)
+
+        def clear_queue():
+            return [], "", scan_programs([])
+
+        add_files.click(pick_files, inputs=[files_state],
+                        outputs=[files_state, files_box, program_list])
+        clear_files.click(clear_queue, outputs=[files_state, files_box, program_list])
         program_list.change(show_program, inputs=program_list, outputs=program)
         program.change(save_program_edit, inputs=program, outputs=None)
 
