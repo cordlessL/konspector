@@ -45,6 +45,10 @@ NOTE_ITEM_CHARS = 150        # длина одного пункта сжатых
 # Паузы между кусками LLM: режим и длительность rest() перечитывает при каждом куске — менять в интерфейсе можно на лету
 PAUSE_MODE = "thermal"     # manual — пауза PAUSE_SECONDS; thermal — только при перегреве
 PAUSE_SECONDS = 10         # длительность паузы (manual)
+# анонсы «Программы вебинара», найденные рядом с записями: путь видео -> {"txt": путь, "text": текст}
+# (текст в значении — отредактированный в интерфейсе; у каждого файла очереди свой анонс)
+PROGRAM_TEXTS = {}
+_SELECTED_PROGRAM = [None]  # запись, чей текст сейчас в поле «Программа вебинара»
 _PAUSE_DIAG = []            # журнал изменений настроек пауз (время, источник, режим, длительность) — отладка
 THROTTLE_SHARE = 0.2        # вызов LLM «шёл при троттлинге», если драйвер замедлял видеокарту дольше этой доли времени
 COOL_TARGET_C = 67           # в режиме thermal ждём остывания до этой температуры (но не дольше COOL_MAX_S)
@@ -1340,6 +1344,8 @@ def process_file(src, opts, env, log, journal=None):
                     passes += prog_passes
             except Exception as e:  # сбой программы не должен ронять основной итог
                 log(f"  ⚠ программа вебинара: не удалось ({e})")
+        else:
+            log(f"  анонс ({Path(src).stem}.txt рядом с записью) не найден — раздел «Программа вебинара» пропущен")
         llm_s = time.time() - t_llm
         total = time.time() - t_all
         sampler.stop()
@@ -1372,6 +1378,46 @@ def process_file(src, opts, env, log, journal=None):
         sampler.stop()
 
 
+def _read_sidecar(path):
+    """Текст .txt: utf-8, при неудаче cp1251 (Блокнот); не читается — None."""
+    for enc in ("utf-8-sig", "utf-8", "cp1251"):
+        try:
+            return Path(path).read_text(encoding=enc).strip()
+        except (UnicodeDecodeError, OSError):
+            continue
+    return None
+
+
+def scan_programs(file_list):
+    """После загрузки записей: ищем <имя записи>.txt рядом с каждой, готовим список выбора."""
+    PROGRAM_TEXTS.clear()
+    _SELECTED_PROGRAM[0] = None
+    choices = []
+    for f in file_list or []:
+        src = getattr(f, "name", f)
+        cand = Path(src).with_name(Path(src).stem + ".txt")
+        text = _read_sidecar(cand) if cand.exists() else None
+        if text is not None:
+            PROGRAM_TEXTS[src] = {"txt": str(cand), "text": text}
+            choices.append((f"{Path(src).name} — {cand.name}", src))
+        else:
+            choices.append((f"{Path(src).name} — анонса нет", src))
+    return gr.update(choices=choices, value=None)
+
+
+def show_program(src):
+    """Выбор записи в списке: её анонс -> текстовое поле (просмотр и правка)."""
+    _SELECTED_PROGRAM[0] = src
+    return (PROGRAM_TEXTS.get(src) or {}).get("text", "")
+
+
+def save_program_edit(text):
+    """Правка текста в поле — в анонс выбранной записи (change срабатывает при уходе из поля)."""
+    src = _SELECTED_PROGRAM[0]
+    if src and src in PROGRAM_TEXTS:
+        PROGRAM_TEXTS[src]["text"] = (text or "").strip()
+
+
 def run_batch(files, mode, scenario, meet_date, multi, nspk, names, own_side, context, program, model,
               max_min, pause_s, pause_mode="thermal", pause_input=None):
     global PAUSE_MODE, PAUSE_SECONDS
@@ -1381,10 +1427,13 @@ def run_batch(files, mode, scenario, meet_date, multi, nspk, names, own_side, co
     PAUSE_MODE = pause_mode or "thermal"
     PAUSE_SECONDS = max(0, int(pause_input or 0))
     _PAUSE_DIAG.append((f"{datetime.now():%H:%M:%S}", "run_batch старт", PAUSE_MODE, PAUSE_SECONDS))
+    # последняя правка текста анонса могла не успеть уйти через program.change — фиксируем на старте
+    if _SELECTED_PROGRAM[0] and _SELECTED_PROGRAM[0] in PROGRAM_TEXTS:
+        PROGRAM_TEXTS[_SELECTED_PROGRAM[0]]["text"] = (program or "").strip()
     names_list = [n.strip() for n in (names or "").split(",") if n.strip()]
     opts = {"mode": mode, "scenario": scenario, "date": (meet_date or str(date.today())).strip(),
             "multi": multi, "nspk": nspk, "names": names_list, "own_side": (own_side or "").strip(),
-            "context": context or "", "program": (program or "").strip(), "model": model, "max_min": max_min or None,
+            "context": context or "", "model": model, "max_min": max_min or None,
             "pause": pause_s or 0}
     ff = find_ffmpeg_dir()
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
@@ -1411,6 +1460,7 @@ def run_batch(files, mode, scenario, meet_date, multi, nspk, names, own_side, co
     yield state()
     for n, src in enumerate(paths, 1):
         log(f"— файл {n} из {len(paths)} —")
+        opts["program"] = PROGRAM_TEXTS.get(src, {}).get("text", "").strip()  # у каждой записи свой анонс
         try:
             gen = process_file(src, opts, env, log, journal_file)
             while True:
@@ -1466,12 +1516,15 @@ def build_ui():
                                       placeholder="Василий")
                 context = gr.Textbox(label="Контекст и глоссарий (необязательно)", lines=3,
                                      placeholder="Участники, компании, термины, как правильно писать названия")
-                program_file = gr.File(label="Анонс из .txt-файла (перетащите — заполнит поле ниже)", file_count="single",
-                                       file_types=[".txt"], type="filepath")
-                program = gr.Textbox(label="Программа вебинара — анонс организаторов (необязательно)", lines=4,
-                                     placeholder="Текст анонса: заявленные пункты, вопросы, цены и промокоды. "
+                program_list = gr.Dropdown(label="Программа вебинара — анонс для записи",
+                                           choices=[], value=None, interactive=True,
+                                           info="При загрузке записей ищется <имя записи>.txt в той же папке. "
+                                                "Выберите запись — текст анонса откроется в поле ниже, можно править "
+                                                "(несколько дополнительных LLM-проходов)")
+                program = gr.Textbox(label="Текст анонса выбранной записи", lines=6,
+                                     placeholder="Заявленные пункты, вопросы, цены и промокоды. "
                                                  "В итог добавится раздел: где каждый пункт в записи и что ведущий ответил",
-                                     info="Только для вебинаров; пункты анонса ищутся в записи (несколько дополнительных LLM-проходов)")
+                                     info="У каждой записи очереди свой анонс; пусто — раздел не добавляется")
                 max_min = gr.Number(value=0, precision=0, label="Только первые N минут (0 — вся запись)",
                                     info="Для проб; по умолчанию обрабатывается вся запись")
                 pause_s = gr.Number(value=60, precision=0, label="Пауза перед разметкой спикеров, с",
@@ -1498,19 +1551,10 @@ def build_ui():
         ev = go.click(run_batch, [files, mode, scenario, meet_date, multi, nspk, names, own_side, context,
                                   program, model, max_min, pause_s, pause_mode, pause_input], [logbox, table, outs, preview])
 
-        # Изменение режима/длительности в интерфейсе применяется с начала следующего куска (rest() перечитывает глобалы)
-        def _load_program_file(path):
-            """Перетащенный .txt с анонсом -> текстовое поле: utf-8, при неудаче cp1251 (Блокнот)."""
-            if not path:
-                return ""
-            for enc in ("utf-8-sig", "utf-8", "cp1251"):
-                try:
-                    return Path(path).read_text(encoding=enc).strip()
-                except (UnicodeDecodeError, OSError):
-                    continue
-            raise gr.Error("Не удалось прочитать файл анонса: файл не в utf-8 и не в cp1251")
-
-        program_file.upload(_load_program_file, inputs=program_file, outputs=program)
+        files.upload(scan_programs, inputs=files, outputs=[program_list])
+        files.change(scan_programs, inputs=files, outputs=[program_list])
+        program_list.change(show_program, inputs=program_list, outputs=program)
+        program.change(save_program_edit, inputs=program, outputs=None)
 
         def _set_pause_mode(m):
             global PAUSE_MODE
