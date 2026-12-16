@@ -43,15 +43,13 @@ FINAL_SHORT_TOKENS = 1200    # лимит итогового ответа, ко�
 FINAL_ANSWER_TOKENS = 4500  # запас окна под итоговый ответ (замер: до 3300 токенов, при длинных списках больше)
 NOTE_ITEM_CHARS = 150        # длина одного пункта сжатых заметок (по ней считаем число пунктов на группу)
 # Паузы между кусками LLM: режим и длительность rest() перечитывает при каждом куске — менять в интерфейсе можно на лету
-PAUSE_MODE = "manual"      # manual — пауза PAUSE_SECONDS; adaptive — ±10 с по времени соседних вызовов; thermal — только при перегреве
-PAUSE_SECONDS = 10         # длительность паузы (manual) и стартовая точка (adaptive)
-PREV_CALL_S = 0.0           # длительности двух последних вызовов LLM (adaptive-режим) — общий счётчик
-PREV2_CALL_S = 0.0          # обновляется и LlmSession.ask, и program_webinar.ask0
+PAUSE_MODE = "thermal"     # manual — пауза PAUSE_SECONDS; thermal — только при перегреве
+PAUSE_SECONDS = 10         # длительность паузы (manual)
 _PAUSE_DIAG = []            # журнал изменений настроек пауз (время, источник, режим, длительность) — отладка
 THROTTLE_SHARE = 0.2        # вызов LLM «шёл при троттлинге», если драйвер замедлял видеокарту дольше этой доли времени
 COOL_TARGET_C = 67           # в режиме thermal ждём остывания до этой температуры (но не дольше COOL_MAX_S)
 COOL_HARD_C = 88             # в режиме thermal пауза, если карта не холоднее
-COOL_MAX_S = 300
+COOL_MAX_S = 600
 TERM_MIN_COUNT = 3           # слово попадает в список имён и названий, если встретилось в записи столько раз
 TERM_MAX = 40
 
@@ -193,7 +191,6 @@ class LlmSession:
         self.share, self.calls, self.slow_calls, self.paused_s = 0.0, 0, 0, 0.0
 
     def ask(self, prompt, ctx, keep_alive="2m", max_tokens=None):
-        global PREV_CALL_S, PREV2_CALL_S
         self.mon.mark()
         t0 = time.time()
         try:
@@ -202,7 +199,6 @@ class LlmSession:
             self.share = self.mon.share()
             self.calls += 1
             self.slow_calls += self.share > THROTTLE_SHARE
-            PREV2_CALL_S, PREV_CALL_S = PREV_CALL_S, time.time() - t0
 
     def rest(self):
         """Генератор (yield None — «обновить журнал»): пауза между кусками по режиму PAUSE_MODE.
@@ -211,24 +207,6 @@ class LlmSession:
         if PAUSE_MODE == "manual":
             if PAUSE_SECONDS > 0:
                 self.log(f"  пауза {PAUSE_SECONDS:.0f} с (manual)…")
-                t0 = time.time()
-                while time.time() - t0 < PAUSE_SECONDS:
-                    time.sleep(min(2.0, PAUSE_SECONDS - (time.time() - t0)))
-                    yield None
-                self.paused_s += time.time() - t0
-            return
-        if PAUSE_MODE == "adaptive":
-            # время вызова сравнивается с предыдущим: дольше на 5+ с — пауза +10, быстрее на 5+ с — пауза -10
-            if self.calls >= 2 or PREV2_CALL_S > 0:  # вызовы были и в этом разделе, или в «программе вебинара»
-                diff = PREV_CALL_S - PREV2_CALL_S
-                if diff > 5:
-                    PAUSE_SECONDS = min(60, PAUSE_SECONDS + 10)
-                    self.log(f"  вызов был на {diff:.0f} с дольше предыдущего — пауза {PAUSE_SECONDS:.0f} с")
-                elif diff < -5:
-                    PAUSE_SECONDS = max(0, PAUSE_SECONDS - 10)
-                    self.log(f"  вызов был на {-diff:.0f} с быстрее предыдущего — пауза {PAUSE_SECONDS:.0f} с")
-            if PAUSE_SECONDS > 0:
-                self.log(f"  пауза {PAUSE_SECONDS:.0f} с (adaptive)…")
                 t0 = time.time()
                 while time.time() - t0 < PAUSE_SECONDS:
                     time.sleep(min(2.0, PAUSE_SECONDS - (time.time() - t0)))
@@ -1395,12 +1373,12 @@ def process_file(src, opts, env, log, journal=None):
 
 
 def run_batch(files, mode, scenario, meet_date, multi, nspk, names, own_side, context, program, model,
-              max_min, pause_s, pause_mode="manual", pause_input=None):
+              max_min, pause_s, pause_mode="thermal", pause_input=None):
     global PAUSE_MODE, PAUSE_SECONDS
     if not files:
         raise gr.Error("Добавьте хотя бы один файл записи")
     # настройки пауз применяются на ходу: rest() перечитывает глобалы перед каждым куском
-    PAUSE_MODE = pause_mode or "manual"
+    PAUSE_MODE = pause_mode or "thermal"
     PAUSE_SECONDS = max(0, int(pause_input or 0))
     _PAUSE_DIAG.append((f"{datetime.now():%H:%M:%S}", "run_batch старт", PAUSE_MODE, PAUSE_SECONDS))
     names_list = [n.strip() for n in (names or "").split(",") if n.strip()]
@@ -1496,17 +1474,15 @@ def build_ui():
                                      info="Только для вебинаров; пункты анонса ищутся в записи (несколько дополнительных LLM-проходов)")
                 max_min = gr.Number(value=0, precision=0, label="Только первые N минут (0 — вся запись)",
                                     info="Для проб; по умолчанию обрабатывается вся запись")
-                pause_s = gr.Number(value=0, precision=0, label="Пауза перед разметкой спикеров, с",
+                pause_s = gr.Number(value=60, precision=0, label="Пауза перед разметкой спикеров, с",
                                     info="0 — без паузы. Замеры показали: пик температуры от паузы не падает")
 
-                pause_mode = gr.Dropdown(choices=["manual", "adaptive", "thermal"], value="manual",
+                pause_mode = gr.Dropdown(choices=["manual", "thermal"], value="thermal",
                                          label="Режим паузы между кусками",
                                          info="Сменить можно и во время обработки — применится со следующего куска. "
-                                              "manual — фиксированная пауза; adaptive — пауза подстраивается ±10 с "
-                                              "по времени соседних вызовов; thermal — пауза только при перегреве GPU")
+                                              "manual — фиксированная пауза; thermal — пауза только при перегреве GPU")
                 pause_input = gr.Number(value=10, precision=0, label="Длительность паузы, с",
-                                        info="manual: длительность паузы; adaptive: стартовая длительность "
-                                             "(дальше подстраивается, 0–60 с); thermal: не используется")
+                                        info="Только для manual: фиксированная пауза между кусками")
 
                 with gr.Row():
                     go = gr.Button("Запустить", variant="primary")

@@ -18,7 +18,7 @@ from pathlib import Path
 
 # ВАЖНО: работаем с ТЕМ ЖЕ экземпляром app, что исполняется (python app.py -> __main__).
 # Обычный «import app» загрузил бы файл второй раз с собственными глобалами:
-# PAUSE_SECONDS/_PAUSE_DIAG/PREV_CALL_S были бы разными для UI и этого модуля
+# PAUSE_SECONDS/_PAUSE_DIAG были бы разными для UI и этого модуля
 # (баг «паузы 20 с превращались в 10»: rest() читал дефолт второй копии).
 app = sys.modules["__main__"]
 
@@ -101,20 +101,14 @@ ANSWER_PROMPT = """{head}
 
 
 def ask0(llm, user, max_tokens, ctx):
-    """Ollama с температурой 0 и окном нужного размера (детерминированные проверки и ответы).
-
-    Считает вызовы для adaptive-режима (app.LlmSession.prev_call_s/prev2_call_s) — общая
-    статистика с основной LLM-частью конвейера."""
+    """Ollama с температурой 0 и окном нужного размера (детерминированные проверки и ответы)."""
     body = {"model": llm, "stream": False, "think": False, "keep_alive": "5m",
             "options": {"num_ctx": ctx, "temperature": 0, "num_predict": max_tokens},
             "messages": [{"role": "system", "content": app.SYSTEM}, {"role": "user", "content": user}]}
     req = urllib.request.Request(f"{app.OLLAMA}/api/chat", json.dumps(body).encode("utf-8"),
                                  {"Content-Type": "application/json"})
-    t0 = time.time()
     with urllib.request.urlopen(req, timeout=900) as r:
         out = json.load(r)["message"]["content"].strip()
-    # длительности двух последних вызовов — общий счётчик с app.LlmSession (adaptive-режим rest())
-    app.PREV_CALL_S, app.PREV2_CALL_S = time.time() - t0, app.PREV_CALL_S
     return out
 
 
@@ -388,7 +382,7 @@ def _program_section(segs, program_text, workdir, model, log, llm_s):
             if frag_len >= 200 and ads < AD_HITS:  # окно дойдёт до LLM (не реклама/не короткое/не якорь):
                 if not anchor_hit(items, item_text(segs, t, t + WINDOW), full_text):
                     if n_llm:
-                        yield from llm_s.rest()  # пауза по режиму (manual/adaptive/thermal)
+                        yield from llm_s.rest()  # пауза по режиму (manual/thermal)
                         yield None
                     n_llm += 1
             num, quote = assign_window(items, segs, t, model, full_text)
