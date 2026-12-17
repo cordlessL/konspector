@@ -1463,27 +1463,44 @@ def run_batch(files, mode, scenario, meet_date, multi, nspk, names, own_side, co
     log(f"В очереди файлов: {len(paths)}")
     t_queue = time.time()  # общее время обработки всей очереди — в строку «Очередь обработана»
     yield state()
-    for n, src in enumerate(paths, 1):
-        log(f"— файл {n} из {len(paths)} —")
-        opts["program"] = PROGRAM_TEXTS.get(src, {}).get("text", "").strip()  # у каждой записи свой анонс
-        try:
-            gen = process_file(src, opts, env, log, journal_file)
-            while True:
-                try:
-                    next(gen)
-                    yield state()
-                except StopIteration as stop:
-                    row, workdir = stop.value
-                    break
-            rows.append(row)
-            outputs += [str(workdir / "итог.md"), str(workdir / "транскрипт.md")]
-            if (workdir / "итог_кратко.md").exists():
-                outputs.append(str(workdir / "итог_кратко.md"))
-            preview = (workdir / "итог.md").read_text(encoding="utf-8")
-        except Exception as e:  # сбой одной записи не останавливает очередь
-            log(f"✘ {Path(src).name}: {e}")
-            rows.append([Path(src).name, mode, "", "", "", "", "ошибка", ""])
-        yield state()
+    gen, done_n = None, 0  # генератор текущего файла; сколько файлов дошло до конца (для строки обрыва)
+    try:
+        for n, src in enumerate(paths, 1):
+            log(f"— файл {n} из {len(paths)} —")
+            opts["program"] = PROGRAM_TEXTS.get(src, {}).get("text", "").strip()  # у каждой записи свой анонс
+            try:
+                gen = process_file(src, opts, env, log, journal_file)
+                while True:
+                    try:
+                        next(gen)
+                        yield state()
+                    except StopIteration as stop:
+                        row, workdir = stop.value
+                        break
+                rows.append(row)
+                outputs += [str(workdir / "итог.md"), str(workdir / "транскрипт.md")]
+                if (workdir / "итог_кратко.md").exists():
+                    outputs.append(str(workdir / "итог_кратко.md"))
+                preview = (workdir / "итог.md").read_text(encoding="utf-8")
+            except Exception as e:  # сбой одной записи не останавливает очередь
+                log(f"✘ {Path(src).name}: {e}")
+                rows.append([Path(src).name, mode, "", "", "", "", "ошибка", ""])
+            yield state()
+            done_n = n
+    except GeneratorExit:
+        # Chrome замораживает/выгружает неактивную вкладку (уснувший ПК рвёт соединение тем более):
+        # Gradio молча закрывает генератор очереди, а except Exception GeneratorExit не ловит —
+        # очередь умирала без единой строки в журнале (случилось 2026-12-17 01:55, файл 3 из 3).
+        # Пишем обрыв в Журнал.txt; yield после GeneratorExit запрещён, поэтому только close()+raise.
+        log(f"✘ очередь остановлена: соединение с вкладкой потеряно (кнопка «Стоп», заморозка/выгрузка "
+            f"вкладки Chrome или сон ПК). Не дообработано файлов: {len(paths) - done_n} из {len(paths)}; "
+            f"дозапустите их — готовые транскрипты возьмутся из кэша.")
+        if gen:  # process_file сразу выполнит свои finally (удаление wav), не дожидаясь сборки мусора
+            try:
+                gen.close()
+            except Exception as e:
+                log(f"  (при закрытии process_file: {e})")
+        raise
     spent = time.time() - t_queue
     log(f"Очередь обработана, затрачено {spent // 3600:.0f} ч {spent % 3600 // 60:.0f} мин")
     yield state()
