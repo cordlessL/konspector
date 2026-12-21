@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from datetime import date, datetime
@@ -26,10 +27,13 @@ from pathlib import Path
 
 import gradio as gr
 
+import sverka as sv  # сверка файлов: что обработано в папке записей и как (кнопка «Сверка» в UI)
+
 HERE = Path(__file__).parent
 OUT = HERE / "out"
 SCEN = HERE / "scenarios"
 RUNS = HERE / "runs.csv"
+SETTINGS = HERE / "настройки.json"   # локальные настройки вне git (папка последней сверки и т.п.)
 OLLAMA = "http://127.0.0.1:11434"
 DEFAULT_LLM = "qwen3.5:9b"
 CHUNK_SEC = 12 * 60          # длина куска для первого прохода LLM
@@ -1423,6 +1427,29 @@ def show_program(src):
     return (PROGRAM_TEXTS.get(src) or {}).get("text", "")
 
 
+def load_sver_folder():
+    """Папка последней сверки из настройки.json (вне git); нет файла — пусто."""
+    try:
+        return json.loads(SETTINGS.read_text(encoding="utf-8")).get("папка_сверки", "")
+    except (OSError, ValueError):
+        return ""
+
+
+def save_sver_folder(path):
+    """Запомнить папку последней сверки; сбой записи не роняет сверку."""
+    try:
+        try:
+            data = json.loads(SETTINGS.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+        data["папка_сверки"] = path
+        SETTINGS.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def save_program_edit(text):
     """Правка текста в поле — в анонс выбранной записи (change срабатывает при уходе из поля)."""
     src = _SELECTED_PROGRAM[0]
@@ -1576,6 +1603,17 @@ def build_ui():
                 with gr.Row():
                     go = gr.Button("Запустить", variant="primary")
                     stop = gr.Button("Остановить")
+
+                with gr.Accordion("Сверка файлов — что обработано и как", open=False):
+                    sver_pick = gr.Button("Выбрать папку…")
+                    sver_folder = gr.Textbox(label="Папка с записями", lines=1,
+                                             value=load_sver_folder(),
+                                             placeholder="Нажмите «Выбрать папку…» или впишите путь",
+                                             info="Сканируется рекурсивно; файлы не изменяются. Папка запоминается "
+                                                  "в настройки.json (вне git). Отчёт: out\\сверка.md и сверка.csv")
+                    sver_btn = gr.Button("Сверка")
+                    sver_summary = gr.Markdown()
+                    sver_table = gr.Dataframe(headers=sv.HEADERS, interactive=False, wrap=True)
             with gr.Column(scale=3):
                 logbox = gr.Textbox(label="Журнал", lines=12, max_lines=12, autoscroll=True, interactive=False)
                 table = gr.Dataframe(
@@ -1610,9 +1648,39 @@ def build_ui():
         def clear_queue():
             return [], "", scan_programs([])
 
+        def pick_sver_folder():
+            """Системный диалог выбора папки (как «Добавить записи…») — чтобы не вбивать путь руками."""
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            try:
+                picked = filedialog.askdirectory(title="Папка с записями для сверки")
+            finally:
+                root.destroy()
+            if picked:
+                save_sver_folder(picked)
+            return picked or gr.update()
+
+        def run_sverka(folder):
+            """Сверка папки записей с прогонами: таблица в UI + сверка.md/csv в out\."""
+            path = (folder or "").strip().strip('"')
+            if not path or not Path(path).is_dir():
+                raise gr.Error("Папка не найдена — нажмите «Выбрать папку…» или впишите существующий путь")
+            try:
+                rows, summary = sv.sverka(path)
+            except Exception as e:  # настоящая причина в всплывашке, трейс — в окне CMD
+                traceback.print_exc()
+                raise gr.Error(f"Сверка не удалась: {e}")
+            save_sver_folder(path)
+            return summary, rows
+
         add_files.click(pick_files, inputs=[files_state],
                         outputs=[files_state, files_box, program_list])
         clear_files.click(clear_queue, outputs=[files_state, files_box, program_list])
+        sver_btn.click(run_sverka, inputs=[sver_folder], outputs=[sver_summary, sver_table])
+        sver_pick.click(pick_sver_folder, outputs=[sver_folder])
         program_list.change(show_program, inputs=program_list, outputs=program)
         program.change(save_program_edit, inputs=program, outputs=None)
 

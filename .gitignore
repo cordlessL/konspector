@@ -5,3 +5,4 @@ __pycache__/
 runs.csv
 llm_runs.csv
 bench_power.csv
+настройки.json
