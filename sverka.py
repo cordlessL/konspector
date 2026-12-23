@@ -23,7 +23,7 @@ VIDEO_EXTS = {".mp4", ".wmv", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".mpg", "
 AUDIO_EXTS = {".m4a", ".mp3", ".wav", ".aac", ".flac", ".opus", ".ogg"}
 EXTENSIONS = VIDEO_EXTS | AUDIO_EXTS
 
-HEADERS = ["Файл", "Длит.", "Размер", "Статус", "Дата прогона", "Режим", "Сценарий",
+HEADERS = ["Файл", "Длит.", "Размер", "Создан", "Статус", "Дата прогона", "Режим", "Сценарий",
            "Анонс", "Программа", "Папка прогона", "Примечание"]
 
 # «▶ <имя>: режим «Обычный», сценарий «Пересказ вебинара»» — первая строка прогона в Журнал.txt
@@ -51,6 +51,15 @@ def size_str(n) -> str:
 def has_sidecar(video: Path) -> bool:
     """Анонс — <имя записи>.txt рядом (существование, без чтения)."""
     return video.with_name(video.stem + ".txt").exists()
+
+
+def created_str(f: Path) -> str:
+    """Дата записи файла (st_mtime): у скачанных — дата скачивания,
+    у скопированных сохраняет исходную дату (ctime на новом диске = дата копирования)."""
+    try:
+        return datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    except OSError:
+        return ""
 
 
 def run_info(d: Path):
@@ -159,6 +168,7 @@ def sverka(folder, out_dir=OUT):
         matched_stems.add(f.stem)
         rel = str(f.relative_to(root))
         anon = "да" if has_sidecar(f) else "—"
+        created = created_str(f)
         note = ""
         # точные совпадения по (имя, размер) + безметочные папки того же имени записи
         fresh = lambda r: r["время"]
@@ -168,22 +178,22 @@ def sverka(folder, out_dir=OUT):
             same = [r for r in by_size.get(size, []) if r["имя"] != name]
             if same:
                 note = f"совпал размер с «{same[0]['имя']}» ({same[0]['папка']}) — файл переименован?"
-            rows.append([rel, "", size_str(size), "не обработан", "", "", "", anon, "", "", note])
+            rows.append([rel, "", size_str(size), created, "не обработан", "", "", "", anon, "", "", note])
             continue
         if group[0]["размер"] is None:  # лучший прогон без метки: размер не сверён
             note = "папка прогона без источника.json — совпал по имени, размер не сверён"
         if len(group) > 1:
             note = (note + "; " if note else "") + f"прогонов ещё: {len(group) - 1}"
         best = group[0]  # свежий прогон; остальные — в примечание
-        rows.append([rel, hms(best["длит"]), size_str(size), status_str(best),
+        rows.append([rel, hms(best["длит"]), size_str(size), created, status_str(best),
                      datetime.fromtimestamp(best["время"]).strftime("%Y-%m-%d %H:%M"),
                      mode_str(best), best["сценарий"] or "—", anon,
                      "да" if best["программа"] else "—", best["папка"], note])
     orphans = [r for r in runs
                if (r["размер"] is not None and (r["имя"], r["размер"]) not in matched_keys)
                or (r["размер"] is None and r["стем"] not in matched_stems)]
-    n_itog = sum(1 for r in rows if r[3] == "итог")
-    n_tr = sum(1 for r in rows if r[3] == "транскрипт")
+    n_itog = sum(1 for r in rows if r[4] == "итог")
+    n_tr = sum(1 for r in rows if r[4] == "транскрипт")
     summary = (f"Записей в папке: {len(rows)} — итог: {n_itog}, транскрипт без итога: {n_tr}, "
                f"не обработано: {len(rows) - n_itog - n_tr}; в out\\ с прогонами, файла в папке нет: {len(orphans)}. "
                f"Отчёт: out\\сверка.md, сверка.csv")
